@@ -212,7 +212,9 @@ def friendly_error(err: Exception) -> str:
         return "This video is private and cannot be downloaded."
     # Checked before "login": Instagram says "rate-limit reached or login required"
     if "rate-limit" in lower or "rate limit" in lower or "429" in lower:
-        return "This site is limiting requests right now. Please try again in a few minutes."
+        return "This app is temporarily unable to download from this site. Please try again later, or try a video from another site."
+    if "unexpected response" in lower or "webpage request" in lower or "unable to download webpage" in lower:
+        return "This site is temporarily blocking downloads. Please try again later, or try a video from another site."
     if any(k in lower for k in ("login", "logged-in", "authentication", "sign in")):
         return "This video needs a login to view, so it cannot be downloaded."
     if "geo" in lower or "deleted" in lower:
