@@ -33,8 +33,8 @@ app.add_middleware(
 # ClipGet only works with the sites listed in the app. Every other site is
 # refused, so the service can't be used to fetch adult or other unwanted content.
 SUPPORTED_SITES_TEXT = (
-    "TikTok, Instagram, Facebook, Pinterest, Dailymotion, Snapchat, Vimeo, "
-    "LinkedIn and Twitch"
+    "TikTok, Instagram, Facebook, Pinterest, Dailymotion, Snapchat "
+    "and LinkedIn"
 )
 UNSUPPORTED_MESSAGE = f"This site isn't supported. ClipGet works with links from {SUPPORTED_SITES_TEXT}."
 YOUTUBE_MESSAGE = f"YouTube is not supported. Please use links from {SUPPORTED_SITES_TEXT}."
@@ -43,7 +43,7 @@ YOUTUBE_MESSAGE = f"YouTube is not supported. Please use links from {SUPPORTED_S
 SUPPORTED_DOMAINS = [
     "tiktok.com", "instagram.com", "instagr.am", "facebook.com", "fb.watch",
     "pin.it", "dailymotion.com", "dai.ly",
-    "snapchat.com", "vimeo.com", "linkedin.com", "twitch.tv",
+    "snapchat.com", "linkedin.com", "lnkd.in",
 ]
 # Pinterest has many country addresses (pinterest.com, pinterest.co.uk, pinterest.fr ...)
 PINTEREST_HOST = re.compile(r"^(?:[a-z0-9-]+\.)*pinterest\.[a-z]{2,3}(?:\.[a-z]{2})?$")
@@ -51,7 +51,7 @@ PINTEREST_HOST = re.compile(r"^(?:[a-z0-9-]+\.)*pinterest\.[a-z]{2,3}(?:\.[a-z]{
 # Short links that only redirect to the real page on the same site
 SHORT_LINK_DOMAINS = [
     "vt.tiktok.com", "vm.tiktok.com", "pin.it", "dai.ly", "fb.watch",
-    "instagr.am", "t.snapchat.com",
+    "instagr.am", "t.snapchat.com", "lnkd.in",
 ]
 # Links like /t/abc or /share/abc also redirect to the real page
 SHARE_PATH = re.compile(r"^/(?:t|share)/")
@@ -60,7 +60,7 @@ SHARE_PATH = re.compile(r"^/(?:t|share)/")
 # extractor, which can read almost any website, is off.
 SUPPORTED_EXTRACTORS = [
     r"tiktok.*", r"instagram.*", r"facebook.*", r"pinterest.*",
-    r"dailymotion.*", r"snapchat.*", r"vimeo.*", r"linkedin.*", r"twitch.*",
+    r"dailymotion.*", r"snapchat.*", r"linkedin.*",
 ]
 
 # YouTube is never allowed, even when it is reached through a redirect or embed
@@ -98,18 +98,56 @@ def extractors_for(url: str) -> list:
         return SUPPORTED_EXTRACTORS + ["generic"]
     return SUPPORTED_EXTRACTORS
 
+# Facebook gives link-preview crawlers the real address of a share link;
+# a normal browser user agent from a server gets a login page instead
+CRAWLER_USER_AGENT = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
+OG_URL_PATTERN = re.compile(
+    r'<meta[^>]+property=["\']og:url["\'][^>]+content=["\']([^"\']+)["\']', re.I
+)
+
+
+def _unwrap_login(url: str) -> str:
+    """facebook.com/login/?next=<real address> -> <real address>"""
+    parsed = urlparse(url)
+    if "login" in parsed.path or "checkpoint" in parsed.path:
+        from urllib.parse import parse_qs
+        nxt = parse_qs(parsed.query).get("next", [""])[0]
+        if nxt.startswith("http"):
+            return nxt
+    return url
+
+
 def resolve_short_link(url: str) -> str:
-    """Follow a short link (pin.it, vt.tiktok.com ...) to the real page so the
-    real address can be checked. Returns the original link if it can't be followed."""
+    """Follow a short link (pin.it, vt.tiktok.com, facebook.com/share/...) to
+    the real page so the real address can be checked. Returns the original
+    link if it can't be followed."""
     if not is_short_link(url):
         return url
+    final = url
     try:
         req = urllib.request.Request(url, headers={"User-Agent": RESOLVE_USER_AGENT})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.geturl()
+        with open_url(req, timeout=10) as resp:
+            final = _unwrap_login(resp.geturl())
     except Exception as e:
         print(f"Could not follow short link {url}: {e}")
-        return url
+
+    # Still a share/login page (Facebook): ask as a link-preview crawler
+    if is_short_link(final) or final == url or "login" in urlparse(final).path:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": CRAWLER_USER_AGENT})
+            with open_url(req, timeout=10) as resp:
+                landed = _unwrap_login(resp.geturl())
+                if not is_short_link(landed) and "login" not in urlparse(landed).path:
+                    return landed
+                body = resp.read(600_000).decode("utf-8", "ignore")
+            match = OG_URL_PATTERN.search(body)
+            if match:
+                og = _unwrap_login(match.group(1).replace("&amp;", "&"))
+                if not is_short_link(og):
+                    return og
+        except Exception as e:
+            print(f"Crawler lookup failed for {url}: {e}")
+    return final
 
 def prepare_link(url: str) -> str:
     """Checks a link from the app and follows short links. Returns the address
@@ -145,8 +183,36 @@ def is_safe_url(url: str) -> bool:
     except Exception:
         return False
 
-# Cookies file path (put cookies.txt in same folder as main.py)
-COOKIES_FILE = os.path.join(os.path.dirname(__file__), "cookies.txt")
+# Cookies file: next to main.py (local runs), or a Render "Secret File"
+# named cookies.txt (Render puts those in /etc/secrets/)
+COOKIES_FILE = next(
+    (
+        path
+        for path in (
+            os.path.join(os.path.dirname(__file__), "cookies.txt"),
+            "/etc/secrets/cookies.txt",
+        )
+        if os.path.exists(path)
+    ),
+    os.path.join(os.path.dirname(__file__), "cookies.txt"),
+)
+
+# Optional proxy for all site requests (e.g. a residential proxy), set as the
+# PROXY_URL environment variable on Render: http://user:pass@host:port
+# TikTok and Instagram block Render's own IP addresses, so the app reads them
+# on the phone first; with a proxy the server becomes a working backup too.
+PROXY_URL = os.environ.get("PROXY_URL", "").strip() or None
+print(f"Proxy: {'on' if PROXY_URL else 'off'}")
+
+
+def open_url(req, timeout: int):
+    """urllib open that goes through PROXY_URL when one is set."""
+    if PROXY_URL:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": PROXY_URL, "https": PROXY_URL})
+        )
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
 
 # ffmpeg is needed to merge video-only + audio streams. Render's Python
 # runtime has no system ffmpeg, so use the binary bundled with imageio-ffmpeg.
@@ -290,6 +356,8 @@ def run_ydl(ydl_opts: dict, url: str, download: bool):
     for attempt in range(attempts):
         try:
             opts = {**ydl_opts, **site_opts(url), "allowed_extractors": extractors_for(url)}
+            if PROXY_URL:
+                opts["proxy"] = PROXY_URL
             with yt_dlp.YoutubeDL(opts) as ydl:
                 if download:
                     ydl.download([url])
@@ -311,7 +379,7 @@ def extract_tiktok_fallback(url: str):
             data=urlencode({"url": url, "hd": 1}).encode(),
             headers={"User-Agent": "Mozilla/5.0"},
         )
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with open_url(req, timeout=20) as resp:
             payload = json.load(resp)
     except Exception as e:
         print(f"tikwm fallback failed for {url}: {e}")

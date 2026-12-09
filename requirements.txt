@@ -1,5 +1,5 @@
 fastapi==0.143.0
 uvicorn==0.54.0
-yt-dlp==2026.8.19
-curl-cffi
+# The curl-cffi extra installs the curl_cffi version this yt-dlp supports
+yt-dlp[default,curl-cffi]==2026.12.6
 imageio-ffmpeg
